@@ -1,0 +1,108 @@
+# Runs the tests, builds Gamernome.exe on GitHub's Windows machine and publishes a GitHub Release
+# whenever a tag like v1.0 is pushed. The release is created with GITHUB_TOKEN,
+# so it shows the github-actions bot as the author.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: powershell
+    env:
+      EXE_NAME: Gamernome.exe
+      ZIP_NAME: Gamernome.zip
+
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      # Build.ps1 uses the .NET Framework 4 csc.exe and the System.Speech.dll in the GAC.
+      # This step fails early with a clear message if the runner image ever stops having them.
+      - name: Check the Windows C# compiler and System.Speech
+        run: |
+          $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) { $csc = Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\csc.exe" }
+          if (-not (Test-Path $csc)) { throw "No .NET Framework 4 csc.exe on this runner" }
+          Write-Host "csc: $csc"
+          $speech = Get-ChildItem -LiteralPath (Join-Path $env:WINDIR "Microsoft.NET\assembly\GAC_MSIL\System.Speech") -Recurse -Filter System.Speech.dll -File -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $speech) { throw "No System.Speech.dll in the GAC on this runner (Build.ps1 only looks there)" }
+          Write-Host "System.Speech: $($speech.FullName)"
+
+      - name: Test and build
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File Build.ps1
+
+      - name: Check the exe
+        run: |
+          $exe = "dist\$env:EXE_NAME"
+          if (-not (Test-Path $exe)) { throw "Build.ps1 did not produce $exe" }
+          $name = [System.Reflection.AssemblyName]::GetAssemblyName((Resolve-Path $exe).Path)
+          Write-Host "OK: $($name.FullName)  $([math]::Round((Get-Item $exe).Length / 1KB)) KB"
+
+      - name: Package the zip and SHA-256
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "out"
+          $pkg = Join-Path $env:RUNNER_TEMP "pkg"
+          New-Item -ItemType Directory -Force $out, $pkg | Out-Null
+          Copy-Item "dist\$env:EXE_NAME" $pkg
+          Copy-Item "README.md" (Join-Path $pkg "README.txt")
+          Copy-Item "LICENSE" (Join-Path $pkg "LICENSE.txt")
+          # Include the sample settings file if the repo has one (any name like *.sample.txt).
+          Get-ChildItem -File -Filter "*.sample.*" | ForEach-Object { Copy-Item $_.FullName $pkg }
+
+          $zip = Join-Path $out $env:ZIP_NAME
+          Compress-Archive -Path "$pkg\*" -DestinationPath $zip -CompressionLevel Optimal
+          $zipHash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $exeHash = (Get-FileHash "$pkg\$env:EXE_NAME" -Algorithm SHA256).Hash.ToLower()
+          [System.IO.File]::WriteAllText("$zip.sha256", "$zipHash  $env:ZIP_NAME`n")
+
+          $tag = $env:GITHUB_REF_NAME
+          $notes = @(
+            "A free minimap metronome for Windows 10 and 11. It plays a sound every few seconds so you remember to check your map.",
+            "",
+            "**Download:** ``$env:ZIP_NAME`` below. Unzip it anywhere and double-click ``$env:EXE_NAME``.",
+            "",
+            "Windows SmartScreen may say **Windows protected your PC** because the app isn't code-signed. Click **More info** and then **Run anyway**. The README explains why.",
+            "",
+            "This release was built from the source at tag ``$tag`` by GitHub Actions.",
+            "",
+            "SHA-256",
+            "",
+            "- ``$env:ZIP_NAME``: ``$zipHash``",
+            "- ``$env:EXE_NAME``: ``$exeHash``",
+            "",
+            "Check your download in PowerShell: ``Get-FileHash $env:ZIP_NAME -Algorithm SHA256``"
+          ) -join "`n"
+          [System.IO.File]::WriteAllText((Join-Path $out "notes.md"), $notes)
+
+          Get-ChildItem $pkg | Format-Table Name, Length -AutoSize | Out-String | Write-Host
+          Write-Host "zip  $zipHash"
+          Write-Host "exe  $exeHash"
+
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "out"
+          $tag = $env:GITHUB_REF_NAME
+          gh release create $tag "$out\$env:ZIP_NAME" "$out\$env:ZIP_NAME.sha256" `
+            --repo $env:GITHUB_REPOSITORY `
+            --title "Gamernome $tag" `
+            --notes-file "$out\notes.md" `
+            --verify-tag
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }

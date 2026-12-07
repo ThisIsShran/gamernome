@@ -1,0 +1,18 @@
+# Build output
+build/
+dist/
+*.exe
+*.pdb
+*.zip
+
+# Settings the app writes next to the exe
+metronome-settings.txt
+
+# Editor and OS clutter
+.vs/
+.vscode/
+bin/
+obj/
+*.log
+Thumbs.db
+desktop.ini
